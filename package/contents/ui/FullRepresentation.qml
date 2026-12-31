@@ -1,6 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
-import QtQuick.Controls as QQC2
+import org.kde.plasma.core as PlasmaCore
 import org.kde.plasma.plasmoid
 import org.kde.plasma.components as PlasmaComponents
 import org.kde.plasma.extras as PlasmaExtras
@@ -8,7 +8,7 @@ import org.kde.kirigami as Kirigami
 import org.kde.plasma.plasma5support as P5Support
 import "utils.js" as Utils
 
-ColumnLayout {
+PlasmaExtras.Representation {
     id: root
 
     Layout.minimumWidth: Kirigami.Units.gridUnit * 18
@@ -17,32 +17,35 @@ ColumnLayout {
     Layout.preferredHeight: popupHeight
     Layout.maximumHeight: popupHeight
 
-    readonly property real popupHeight: {
-        if (root.loading || root.usbLoading)
-            return Kirigami.Units.gridUnit * 5
+    collapseMarginsHint: true
 
-        if (root.confirming)
-            return Kirigami.Units.gridUnit * 14
+    readonly property bool hasEntries: bootEntriesModel.count > 0 || usbDevicesModel.count > 0
+    readonly property bool busy: loading || usbLoading
 
-        if (root.errorText !== "")
-            return Kirigami.Units.gridUnit * 8
-
-        var items = bootEntriesModel.count + usbDevicesModel.count
-        var headers = 0
-        if (bootEntriesModel.count > 0) headers++ // Boot Options
-        if (usbDevicesModel.count > 0) headers++ // USB Devices
-        items += headers
-
-        if (items === 0)
-            return Kirigami.Units.gridUnit * 6
-
-        return Math.min(bootEntriesModel.count * Kirigami.Units.gridUnit * 2.5
-                        + usbDevicesModel.count * Kirigami.Units.gridUnit * 2.5
-                        + headers * Kirigami.Units.gridUnit * 1.5
-                        + Kirigami.Units.largeSpacing * 2,
-                        Kirigami.Units.gridUnit * 30)
+    // Exactly one of these is shown at a time
+    readonly property string view: {
+        if (confirming)
+            return "confirm"
+        if (errorText !== "")
+            return "error"
+        if (hasEntries)
+            return "list"
+        return busy ? "loading" : "empty"
     }
-    spacing: 0
+
+    readonly property real popupHeight: {
+        var content
+        if (view === "confirm")
+            content = confirmView.implicitHeight + Kirigami.Units.gridUnit * 2
+        else if (view === "list")
+            content = Math.min(entriesColumn.implicitHeight + Kirigami.Units.smallSpacing * 2,
+                               Kirigami.Units.gridUnit * 30)
+        else if (view === "error")
+            content = errorMessage.implicitHeight + Kirigami.Units.gridUnit * 2
+        else
+            content = Kirigami.Units.gridUnit * 8
+        return Math.ceil(heading.implicitHeight + content)
+    }
 
     property string currentBootNum: ""
     property string nextBootNum: ""
@@ -60,6 +63,8 @@ ColumnLayout {
     property bool selectedIsUsb: false
     property var selectedUsbData: ({})
     property int refreshCounter: 0
+    property string pendingBootOutput: ""
+    property string pendingUsbOutput: ""
 
     readonly property string scriptsDir: {
         var url = Qt.resolvedUrl(".").toString()
@@ -71,60 +76,16 @@ ColumnLayout {
         return url
     }
 
-    ListModel {
-        id: bootEntriesModel
+    // Update the list only once both scans are done, so it doesn't flicker
+    function applyResults() {
+        if (root.busy || root.errorText !== "")
+            return
+        parseBootEntries(root.pendingBootOutput)
+        parseUsbDevices(root.pendingUsbOutput)
     }
 
-    ListModel {
-        id: usbDevicesModel
-    }
-
-    P5Support.DataSource {
-        id: executable
-        engine: "executable"
-        connectedSources: []
-
-        onNewData: function(sourceName, data) {
-            var stdout = data["stdout"] || ""
-            var exitCode = data["exit code"]
-
-            if (sourceName.indexOf("efibootmgr #") !== -1) {
-                if (exitCode !== 0) {
-                    root.errorText = i18n("Failed to read boot entries.\nEnsure efibootmgr is installed and EFI variables are accessible.")
-                    root.loading = false
-                } else {
-                    parseBootEntries(stdout)
-                    root.loading = false
-                }
-            } else if (sourceName.indexOf("efibootmgr -o") !== -1) {
-                if (exitCode !== 0) {
-                    root.errorText = i18n("Failed to set default boot entry.\nAuthentication may have been cancelled.")
-                } else {
-                    refresh()
-                }
-            } else if (sourceName.indexOf("efibootmgr -n") !== -1) {
-                if (exitCode !== 0) {
-                    root.errorText = i18n("Failed to set next boot entry.\nAuthentication may have been cancelled.")
-                    root.confirming = false
-                } else {
-                    executable.connectSource("systemctl reboot")
-                }
-            } else if (sourceName.indexOf("nextboot-usb-scan.sh") !== -1) {
-                if (exitCode === 0) {
-                    parseUsbDevices(stdout)
-                }
-                root.usbLoading = false
-            } else if (sourceName.indexOf("nextboot-usb-boot.sh") !== -1) {
-                if (exitCode !== 0 || stdout.indexOf("OK:") === -1) {
-                    root.errorText = i18n("Failed to create USB boot entry.\nAuthentication may have been cancelled.")
-                    root.confirming = false
-                } else {
-                    executable.connectSource("systemctl reboot")
-                }
-            }
-
-            disconnectSource(sourceName)
-        }
+    function isStale(sourceName) {
+        return !sourceName.endsWith("#" + root.refreshCounter)
     }
 
     function parseBootEntries(output) {
@@ -407,8 +368,8 @@ ColumnLayout {
         root.confirming = false
         root.confirmingDefault = false
         root.selectedIsUsb = false
-        bootEntriesModel.clear()
-        usbDevicesModel.clear()
+        root.pendingBootOutput = ""
+        root.pendingUsbOutput = ""
         root.refreshCounter++
         executable.connectSource("efibootmgr #" + root.refreshCounter)
         executable.connectSource("bash " + root.scriptsDir + "/nextboot-usb-scan.sh #" + root.refreshCounter)
@@ -417,101 +378,210 @@ ColumnLayout {
     Component.onCompleted: refresh()
 
     onExpandedChanged: {
-        if (expanded) refresh()
+        // A scan that is already running (e.g. on first open) is recent enough
+        if (expanded && !busy) refresh()
     }
 
-    P5Support.DataSource {
-        id: hotplugMonitor
-        engine: "hotplug"
+    header: PlasmaExtras.PlasmoidHeading {
+        id: heading
 
-        onSourceAdded: {
-            if (root.expanded && !root.confirming) hotplugDebounce.restart()
+        // The system tray already provides a title and a configure button
+        readonly property bool inTray: Plasmoid.containmentDisplayHints & PlasmaCore.Types.ContainmentDrawsPlasmoidHeading
+
+        contentItem: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            PlasmaExtras.Heading {
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.smallSpacing * 2
+                level: 1
+                text: heading.inTray ? "" : Plasmoid.title
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+            }
+
+            PlasmaComponents.BusyIndicator {
+                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+                visible: root.busy && root.view === "list"
+            }
+
+            PlasmaComponents.ToolButton {
+                icon.name: "view-refresh-symbolic"
+                display: PlasmaComponents.AbstractButton.IconOnly
+                text: i18n("Refresh")
+                enabled: !root.busy && !root.confirming
+                onClicked: refresh()
+
+                PlasmaComponents.ToolTip.text: text
+                PlasmaComponents.ToolTip.visible: hovered
+                PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
+
+            PlasmaComponents.ToolButton {
+                icon.name: "configure-symbolic"
+                display: PlasmaComponents.AbstractButton.IconOnly
+                text: i18n("Configure\u2026")
+                visible: !heading.inTray
+                onClicked: Plasmoid.internalAction("configure").trigger()
+
+                PlasmaComponents.ToolTip.text: text
+                PlasmaComponents.ToolTip.visible: hovered
+                PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
+            }
         }
-        onSourceRemoved: {
-            if (root.expanded && !root.confirming) hotplugDebounce.restart()
+    }
+
+    contentItem: Item {
+        ListModel {
+            id: bootEntriesModel
         }
-    }
 
-    Timer {
-        id: hotplugDebounce
-        interval: 500
-        onTriggered: refresh()
-    }
-
-    // Loading
-    PlasmaComponents.BusyIndicator {
-        Layout.alignment: Qt.AlignCenter
-        Layout.fillHeight: true
-        visible: root.loading || root.usbLoading
-        running: visible
-    }
-
-    // Error
-    PlasmaExtras.PlaceholderMessage {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        visible: !root.loading && !root.usbLoading && root.errorText !== "" && !root.confirming
-        text: root.errorText
-        iconName: "dialog-error-symbolic"
-
-        helpfulAction: Kirigami.Action {
-            text: i18n("Retry")
-            icon.name: "view-refresh-symbolic"
-            onTriggered: refresh()
+        ListModel {
+            id: usbDevicesModel
         }
-    }
 
-    // Boot entries list
-    ColumnLayout {
-        Layout.fillWidth: true
-        visible: !root.loading && !root.usbLoading && root.errorText === "" && !root.confirming
-                 && (bootEntriesModel.count > 0 || usbDevicesModel.count > 0)
-        spacing: 0
+        P5Support.DataSource {
+            id: executable
+            engine: "executable"
+            connectedSources: []
 
-                // --- Boot Options header ---
-                Item {
-                    Layout.fillWidth: true
-                    Layout.preferredHeight: Kirigami.Units.gridUnit * 1.5
-                    visible: bootEntriesModel.count > 0
+            onNewData: function(sourceName, data) {
+                var stdout = data["stdout"] || ""
+                var exitCode = data["exit code"]
 
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: Kirigami.Units.smallSpacing * 2
-                        anchors.rightMargin: Kirigami.Units.smallSpacing * 2
-                        spacing: Kirigami.Units.smallSpacing
-
-                        Kirigami.Icon {
-                            source: "drive-harddisk-symbolic"
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                            opacity: 0.7
-                        }
-
-                        PlasmaComponents.Label {
-                            text: i18n("Boot Options")
-                            font: Kirigami.Theme.smallFont
-                            opacity: 0.7
-                        }
-
-                        Kirigami.Separator {
-                            Layout.fillWidth: true
-                        }
+                if (sourceName.indexOf("efibootmgr #") !== -1) {
+                    if (isStale(sourceName)) {
+                        // Superseded by a newer refresh
+                    } else if (exitCode !== 0) {
+                        root.errorText = i18n("Failed to read boot entries.\nEnsure efibootmgr is installed and EFI variables are accessible.")
+                        root.loading = false
+                    } else {
+                        root.pendingBootOutput = stdout
+                        root.loading = false
+                        applyResults()
+                    }
+                } else if (sourceName.indexOf("efibootmgr -o") !== -1) {
+                    if (exitCode !== 0) {
+                        root.errorText = i18n("Failed to set default boot entry.\nAuthentication may have been cancelled.")
+                    } else {
+                        refresh()
+                    }
+                } else if (sourceName.indexOf("efibootmgr -n") !== -1) {
+                    if (exitCode !== 0) {
+                        root.errorText = i18n("Failed to set next boot entry.\nAuthentication may have been cancelled.")
+                        root.confirming = false
+                    } else {
+                        executable.connectSource("systemctl reboot")
+                    }
+                } else if (sourceName.indexOf("nextboot-usb-scan.sh") !== -1) {
+                    if (!isStale(sourceName)) {
+                        root.pendingUsbOutput = exitCode === 0 ? stdout : ""
+                        root.usbLoading = false
+                        applyResults()
+                    }
+                } else if (sourceName.indexOf("nextboot-usb-boot.sh") !== -1) {
+                    if (exitCode !== 0 || stdout.indexOf("OK:") === -1) {
+                        root.errorText = i18n("Failed to create USB boot entry.\nAuthentication may have been cancelled.")
+                        root.confirming = false
+                    } else {
+                        executable.connectSource("systemctl reboot")
                     }
                 }
 
-                // --- Boot entries ---
+                disconnectSource(sourceName)
+            }
+        }
+
+        P5Support.DataSource {
+            id: hotplugMonitor
+            engine: "hotplug"
+
+            onSourceAdded: {
+                if (root.expanded && !root.confirming) hotplugDebounce.restart()
+            }
+            onSourceRemoved: {
+                if (root.expanded && !root.confirming) hotplugDebounce.restart()
+            }
+        }
+
+        Timer {
+            id: hotplugDebounce
+            interval: 500
+            onTriggered: refresh()
+        }
+
+        PlasmaComponents.BusyIndicator {
+            anchors.centerIn: parent
+            visible: root.view === "loading"
+            running: visible
+        }
+
+        PlasmaExtras.PlaceholderMessage {
+            id: errorMessage
+
+            anchors.centerIn: parent
+            width: parent.width - Kirigami.Units.gridUnit * 2
+            visible: root.view === "error"
+            text: root.errorText
+            iconName: "dialog-error-symbolic"
+
+            helpfulAction: Kirigami.Action {
+                text: i18n("Retry")
+                icon.name: "view-refresh-symbolic"
+                onTriggered: refresh()
+            }
+        }
+
+        PlasmaExtras.PlaceholderMessage {
+            anchors.centerIn: parent
+            width: parent.width - Kirigami.Units.gridUnit * 2
+            visible: root.view === "empty"
+            text: i18n("No boot entries found")
+            iconName: "drive-harddisk-symbolic"
+        }
+
+        PlasmaComponents.ScrollView {
+            id: scrollView
+
+            anchors.fill: parent
+            visible: root.view === "list"
+            padding: Kirigami.Units.smallSpacing
+            contentWidth: availableWidth
+            PlasmaComponents.ScrollBar.horizontal.policy: PlasmaComponents.ScrollBar.AlwaysOff
+
+            ColumnLayout {
+                id: entriesColumn
+
+                width: scrollView.availableWidth
+                spacing: 0
+
+                // Only label the sections when there is more than one kind of entry
+                PlasmaExtras.ListSectionHeader {
+                    Layout.fillWidth: true
+                    visible: usbDevicesModel.count > 0 && bootEntriesModel.count > 0
+                    label: i18n("Boot Options")
+                }
+
                 Repeater {
                     model: bootEntriesModel
 
                     delegate: PlasmaComponents.ItemDelegate {
+                        id: bootDelegate
+
                         Layout.fillWidth: true
+                        Accessible.name: model.name
+                        Accessible.description: i18n("Reboot into this entry")
+                        Keys.onReturnPressed: click()
+                        Keys.onEnterPressed: click()
+                        onClicked: triggerBoot(model.bootNum, model.name)
 
                         contentItem: RowLayout {
-                            spacing: Kirigami.Units.smallSpacing
+                            spacing: Kirigami.Units.smallSpacing * 2
 
                             Kirigami.Icon {
                                 source: model.entryIcon
-
+                                fallback: "drive-harddisk-symbolic"
                                 Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                                 Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                             }
@@ -523,6 +593,7 @@ ColumnLayout {
                                 PlasmaComponents.Label {
                                     Layout.fillWidth: true
                                     text: model.name
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     font.bold: model.isCurrent
                                 }
@@ -536,87 +607,68 @@ ColumnLayout {
                                         if (!model.active) parts.push(i18n("Inactive"))
                                         return parts.join(" \u00b7 ")
                                     }
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     font: Kirigami.Theme.smallFont
-                                    opacity: 0.7
+                                    opacity: 0.75
                                 }
                             }
 
-                            Kirigami.Icon {
-                                source: model.isDefault ? "favorite-symbolic" : "non-starred-symbolic"
-                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                opacity: model.isDefault ? 0.7 : 0.3
-
-                                MouseArea {
-                                    anchors.fill: parent
-                                    cursorShape: model.isDefault ? Qt.ArrowCursor : Qt.PointingHandCursor
-                                    enabled: !model.isDefault
-                                    onClicked: triggerSetDefault(model.bootNum, model.name)
-                                }
-
-                                PlasmaComponents.ToolTip {
-                                    text: model.isDefault ? i18n("Default boot entry") : i18n("Set as default boot entry")
-                                }
-                            }
-
+                            // Hints that clicking the row reboots
                             Kirigami.Icon {
                                 source: "system-reboot-symbolic"
+                                opacity: bootDelegate.hovered || bootDelegate.visualFocus ? 1 : 0
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
 
-                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                opacity: 0.5
+                                Behavior on opacity {
+                                    NumberAnimation { duration: Kirigami.Units.shortDuration }
+                                }
+                            }
+
+                            PlasmaComponents.ToolButton {
+                                icon.name: model.isDefault ? "starred-symbolic" : "non-starred-symbolic"
+                                display: PlasmaComponents.AbstractButton.IconOnly
+                                text: model.isDefault ? i18n("Default boot entry") : i18n("Set as default boot entry")
+                                onClicked: {
+                                    if (!model.isDefault)
+                                        triggerSetDefault(model.bootNum, model.name)
+                                }
+
+                                PlasmaComponents.ToolTip.text: text
+                                PlasmaComponents.ToolTip.visible: hovered
+                                PlasmaComponents.ToolTip.delay: Kirigami.Units.toolTipDelay
                             }
                         }
-
-                        onClicked: triggerBoot(model.bootNum, model.name)
                     }
                 }
 
-                // --- USB section header ---
-                Item {
+                PlasmaExtras.ListSectionHeader {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: Kirigami.Units.gridUnit * 1.5
                     visible: usbDevicesModel.count > 0
-
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: Kirigami.Units.smallSpacing * 2
-                        anchors.rightMargin: Kirigami.Units.smallSpacing * 2
-                        spacing: Kirigami.Units.smallSpacing
-
-                        Kirigami.Icon {
-                            source: "drive-removable-media-usb-symbolic"
-                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                            opacity: 0.7
-                        }
-
-                        PlasmaComponents.Label {
-                            text: i18n("USB Devices")
-                            font: Kirigami.Theme.smallFont
-                            opacity: 0.7
-                        }
-
-                        Kirigami.Separator {
-                            Layout.fillWidth: true
-                        }
-                    }
+                    label: i18n("USB Devices")
                 }
 
-                // --- USB boot entries ---
                 Repeater {
                     model: usbDevicesModel
 
                     delegate: PlasmaComponents.ItemDelegate {
+                        id: usbDelegate
+
                         Layout.fillWidth: true
+                        Accessible.name: model.displayName
+                        Accessible.description: i18n("Reboot into this entry")
+                        Keys.onReturnPressed: click()
+                        Keys.onEnterPressed: click()
+                        onClicked: triggerUsbBoot(model.diskPath, model.partNum,
+                                                  model.efiPath, model.displayName,
+                                                  model.existingBootNum)
 
                         contentItem: RowLayout {
-                            spacing: Kirigami.Units.smallSpacing
+                            spacing: Kirigami.Units.smallSpacing * 2
 
                             Kirigami.Icon {
                                 source: "drive-removable-media-usb-symbolic"
-    
                                 Layout.preferredWidth: Kirigami.Units.iconSizes.medium
                                 Layout.preferredHeight: Kirigami.Units.iconSizes.medium
                             }
@@ -628,124 +680,109 @@ ColumnLayout {
                                 PlasmaComponents.Label {
                                     Layout.fillWidth: true
                                     text: model.displayName
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                 }
 
                                 PlasmaComponents.Label {
                                     Layout.fillWidth: true
-                                    text: {
-                                        var parts = []
-                                        if (model.label)
-                                            parts.push(model.label)
-                                        parts.push(model.partPath)
-                                        return parts.join(" \u00b7 ")
-                                    }
+                                    text: model.label ? model.label + " \u00b7 " + model.partPath : model.partPath
+                                    textFormat: Text.PlainText
                                     elide: Text.ElideRight
                                     font: Kirigami.Theme.smallFont
-                                    opacity: 0.7
+                                    opacity: 0.75
                                 }
                             }
 
+                            // Hints that clicking the row reboots
                             Kirigami.Icon {
                                 source: "system-reboot-symbolic"
-    
-                                Layout.preferredWidth: Kirigami.Units.iconSizes.small
-                                Layout.preferredHeight: Kirigami.Units.iconSizes.small
-                                opacity: 0.5
+                                opacity: usbDelegate.hovered || usbDelegate.visualFocus ? 1 : 0
+                                Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+                                Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+
+                                Behavior on opacity {
+                                    NumberAnimation { duration: Kirigami.Units.shortDuration }
+                                }
                             }
                         }
-
-                        onClicked: triggerUsbBoot(model.diskPath, model.partNum,
-                                                  model.efiPath, model.displayName,
-                                                  model.existingBootNum)
                     }
                 }
-    }
-
-    // Empty state
-    PlasmaExtras.PlaceholderMessage {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        visible: !root.loading && !root.usbLoading && root.errorText === "" && !root.confirming
-                 && bootEntriesModel.count === 0 && usbDevicesModel.count === 0
-        text: i18n("No boot entries found")
-        iconName: "drive-harddisk-symbolic"
-    }
-
-    // Confirmation view
-    ColumnLayout {
-        Layout.fillWidth: true
-        Layout.fillHeight: true
-        Layout.margins: Kirigami.Units.largeSpacing
-        visible: root.confirming
-        spacing: Kirigami.Units.largeSpacing
-
-        Item { Layout.fillHeight: true }
-
-        Kirigami.Icon {
-            Layout.alignment: Qt.AlignHCenter
-            source: root.confirmingDefault ? "favorite-symbolic"
-                  : root.selectedIsUsb ? "drive-removable-media-usb-symbolic"
-                  : "system-reboot-symbolic"
-
-            Layout.preferredWidth: Kirigami.Units.iconSizes.huge
-            Layout.preferredHeight: Kirigami.Units.iconSizes.huge
+            }
         }
 
-        PlasmaComponents.Label {
-            Layout.fillWidth: true
-            Layout.maximumWidth: Kirigami.Units.gridUnit * 16
-            Layout.alignment: Qt.AlignHCenter
-            horizontalAlignment: Text.AlignHCenter
-            wrapMode: Text.WordWrap
-            text: root.confirmingDefault
-                ? i18n("Set <b>%1</b> as default?", root.selectedBootName)
-                : i18n("Reboot into <b>%1</b>?", root.selectedBootName)
-        }
+        // Confirmation view
+        ColumnLayout {
+            id: confirmView
 
-        PlasmaComponents.Label {
-            Layout.fillWidth: true
-            Layout.alignment: Qt.AlignHCenter
-            horizontalAlignment: Text.AlignHCenter
-            font: Kirigami.Theme.smallFont
-            opacity: 0.7
-            text: root.confirmingDefault
-                ? i18n("This will change the default boot order")
-                : root.selectedIsUsb
-                    ? i18n("A temporary boot entry will be created for this USB device")
-                    : i18n("Boot%1 will be set as the next boot entry", root.selectedBootNum)
-        }
-
-        RowLayout {
-            Layout.alignment: Qt.AlignHCenter
+            anchors.centerIn: parent
+            width: parent.width - Kirigami.Units.gridUnit * 2
+            visible: root.view === "confirm"
             spacing: Kirigami.Units.largeSpacing
 
-            PlasmaComponents.Button {
-                text: i18n("Cancel")
-                icon.name: "dialog-cancel"
-                onClicked: {
-                    root.confirming = false
-                    root.confirmingDefault = false
-                }
+            Kirigami.Icon {
+                Layout.alignment: Qt.AlignHCenter
+                source: root.confirmingDefault ? "starred-symbolic"
+                      : root.selectedIsUsb ? "drive-removable-media-usb-symbolic"
+                      : "system-reboot-symbolic"
+
+                Layout.preferredWidth: Kirigami.Units.iconSizes.huge
+                Layout.preferredHeight: Kirigami.Units.iconSizes.huge
             }
 
-            PlasmaComponents.Button {
-                text: root.confirmingDefault ? i18n("Set Default") : i18n("Reboot Now")
-                icon.name: root.confirmingDefault ? "favorite" : "system-reboot"
-                onClicked: {
-                    if (root.confirmingDefault) {
-                        setDefaultBoot(root.selectedBootNum)
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignHCenter
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                text: root.confirmingDefault
+                    ? i18n("Set <b>%1</b> as default?", root.selectedBootName)
+                    : i18n("Reboot into <b>%1</b>?", root.selectedBootName)
+            }
+
+            PlasmaComponents.Label {
+                Layout.fillWidth: true
+                Layout.alignment: Qt.AlignHCenter
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.WordWrap
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
+                text: root.confirmingDefault
+                    ? i18n("This will change the default boot order")
+                    : root.selectedIsUsb
+                        ? i18n("A temporary boot entry will be created for this USB device")
+                        : i18n("Boot%1 will be set as the next boot entry", root.selectedBootNum)
+            }
+
+            RowLayout {
+                Layout.alignment: Qt.AlignHCenter
+                spacing: Kirigami.Units.largeSpacing
+
+                PlasmaComponents.Button {
+                    text: i18n("Cancel")
+                    icon.name: "dialog-cancel-symbolic"
+                    onClicked: {
                         root.confirming = false
                         root.confirmingDefault = false
-                    } else if (root.selectedIsUsb) {
-                        executeUsbBoot()
-                    } else {
-                        setNextBootAndReboot(root.selectedBootNum)
+                    }
+                }
+
+                PlasmaComponents.Button {
+                    text: root.confirmingDefault ? i18n("Set Default") : i18n("Reboot Now")
+                    icon.name: root.confirmingDefault ? "starred-symbolic" : "system-reboot-symbolic"
+                    onClicked: {
+                        if (root.confirmingDefault) {
+                            setDefaultBoot(root.selectedBootNum)
+                            root.confirming = false
+                            root.confirmingDefault = false
+                        } else if (root.selectedIsUsb) {
+                            executeUsbBoot()
+                        } else {
+                            setNextBootAndReboot(root.selectedBootNum)
+                        }
                     }
                 }
             }
         }
-
-        Item { Layout.fillHeight: true }
     }
 }
